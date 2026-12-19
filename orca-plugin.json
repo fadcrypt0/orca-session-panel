@@ -1,0 +1,64 @@
+{
+  "manifestVersion": 2,
+  "id": "session-panel",
+  "name": "Session",
+  "version": "0.2.0",
+  "description": "Context, active plans and limit usage for Claude Code and Codex. Saves per-chat estimates locally.",
+  "repository": "https://github.com/fadcrypt0/orca-session-panel",
+  "homepage": "https://github.com/fadcrypt0/orca-session-panel",
+  "license": "MIT",
+  "author": {
+    "name": "fadcrypt0"
+  },
+  "engines": {
+    "orca": ">=1.4.300"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "session-panel",
+        "title": "Session",
+        "icon": "gauge",
+        "entry": "src/panel.html"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "session-stats",
+        "text": "Session",
+        "icon": "gauge",
+        "tooltip": "Context and limits of the current chat"
+      }
+    ],
+    "settings": [
+      {
+        "key": "claudeContextWindow",
+        "title": "Claude context window (tokens)",
+        "description": "0 means auto: Opus 1,000,000, others 200,000.",
+        "type": "integer",
+        "default": 0,
+        "minimum": 0
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "history:read"
+    },
+    {
+      "kind": "agent:read"
+    },
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "storage:own"
+    }
+  ]
+}
