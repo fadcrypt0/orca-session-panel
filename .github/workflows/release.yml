@@ -1,0 +1,62 @@
+# Release: GitHub publishes the release page itself, nobody signs in anywhere.
+#
+# - push to main or of a tag v*: when tag v<version from orca-plugin.json> exists on that commit's
+#   history and has no release yet, publish it (Latest) with that version's CHANGELOG.md section.
+# - Run workflow: the same for a listed existing tag (e.g. "v0.2.0").
+#
+# Nothing is attached: Orca installs the plugin straight from the tagged source.
+# A release that already exists is left alone.
+name: release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to publish, e.g. v0.2.0"
+        required: true
+
+# Read-only by default; only this job may write, and it runs no script from the repository.
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            tag="$INPUT_TAG"
+            git checkout -q "refs/tags/$tag"
+          else
+            tag="v$(jq -r .version orca-plugin.json)"
+          fi
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Not a release tag: $tag" >&2; exit 1; }
+          version="${tag#v}"
+          [ "$(git show "refs/tags/$tag:orca-plugin.json" 2> /dev/null | jq -r .version)" = "$version" ] || {
+            echo "Tag $tag is missing or its orca-plugin.json is not version $version: nothing to publish."; exit 0; }
+          if gh release view "$tag" > /dev/null 2>&1; then
+            echo "Release $tag already exists."; exit 0
+          fi
+          {
+            git show "refs/tags/$tag:CHANGELOG.md" | awk -v h="## $tag" '$0 == h {on = 1; next} /^## / {on = 0} on'
+            echo
+            echo 'Install: `orca plugin install fadcrypt0/orca-session-panel`'
+          } > body.md
+          grep -q '[^[:space:]]' body.md
+          gh release create "$tag" --verify-tag --latest --title "Session $version" --notes-file body.md
