@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="#install"><img src="assets/badges.png" alt="Install: orca plugin · version 0.2.0 · Claude Code and Codex · no tokens spent" width="605"></a>
+  <a href="#install"><img src="assets/badges.png" alt="Install: orca plugin · version 0.2.1 · Claude Code and Codex · no tokens spent" width="603"></a>
 </p>
 
 <p align="center">
@@ -24,7 +24,7 @@ Agents: run it with `--json`. Exit code 3 means approval is needed: show the use
 
 | Part | For the open chat |
 |:---|:---|
-| Context | used and free, split into system, messages, replies, files, commands, search, images |
+| Context | used and free, split into system, messages, replies, files, commands, search, images; the autocompact buffer; choose when it autocompacts |
 | Limits | 5 hours and week: this chat, other chats on this computer, elsewhere |
 | Plan | the agent's current tasks, gone when the turn ends |
 | Resources | memory and CPU of Orca, agents and terminals |
@@ -34,7 +34,7 @@ Works the same for Claude Code and Codex. English and Russian.
 
 ## Privacy
 
-Reads local chat history, Orca's limit readings and Orca's memory diagnostics. Saves only numbers per chat under a hashed id. No network, no model calls, no tokens. Limit shares per chat are estimates; totals and reset times come from the provider.
+Reads local chat history, Orca's limit readings and Orca's memory diagnostics. Saves only numbers per chat under a hashed id. Changing "Autocompact at" writes one value, as `/autocompact` does: `autoCompactWindow` in Claude's settings.json or `model_context_window` in Codex's config.toml. No network, no model calls, no tokens. Limit shares per chat are estimates; totals and reset times come from the provider.
 
 ## Development
 

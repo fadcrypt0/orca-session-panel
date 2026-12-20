@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "session-panel",
   "name": "Session",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Context, active plans and limit usage for Claude Code and Codex. Saves per-chat estimates locally.",
   "repository": "https://github.com/fadcrypt0/orca-session-panel",
   "homepage": "https://github.com/fadcrypt0/orca-session-panel",
@@ -37,7 +37,7 @@
       {
         "key": "claudeContextWindow",
         "title": "Claude context window (tokens)",
-        "description": "0 means auto: Opus 1,000,000, others 200,000.",
+        "description": "0 means auto: the same window Claude Code uses (its /autocompact setting).",
         "type": "integer",
         "default": 0,
         "minimum": 0

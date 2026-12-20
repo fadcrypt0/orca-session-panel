@@ -60,11 +60,22 @@
       .row.free { color: var(--orca-muted-foreground); }
       .dot { width: 10px; height: 10px; border-radius: 2px; }
       .row.free .dot { border: 1px solid var(--line); }
+      /* The part the agent keeps free and compacts before it: hatched, like the reserve in /context. */
+      .bar i.reserve, .dot.reserve {
+        background: repeating-linear-gradient(135deg, color-mix(in srgb, var(--orca-foreground) 38%, transparent) 0 2px, transparent 2px 4px);
+      }
       .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
       .val { color: var(--orca-muted-foreground); text-align: right; white-space: nowrap; }
       .pct { text-align: right; font-weight: 600; white-space: nowrap; }
       .row.free .pct { font-weight: 400; }
       .limit { margin-bottom: 16px; }
+      .acw { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin: 9px 0 2px; font-size: 12.5px; }
+      .acw select {
+        font: inherit; font-size: 12.5px; color: var(--orca-foreground);
+        background: var(--orca-card, var(--orca-background)); border: 1px solid var(--line);
+        border-radius: 6px; padding: 3px 6px; outline: none; max-width: 62%;
+      }
+      .acw select:disabled { opacity: .6; }
       .total { display: flex; justify-content: space-between; margin-top: 8px; font-size: 12.5px; }
       .total b { font-weight: 600; }
       .age { font-size: 11.5px; margin-top: 6px; }

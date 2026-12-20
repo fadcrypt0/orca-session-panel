@@ -15,7 +15,7 @@ const chat = (over: Partial<ChatView>): ChatView => ({
   lastAt: NOW,
   prompts: 4,
   requests: 40,
-  context: { used: 120_000, window: 1_000_000, percent: 12, parts: { system: 30_000, user: 20_000, model: 40_000, files: 20_000, commands: 10_000, search: 0, images: 0, other: 0 } },
+  context: { used: 120_000, window: 1_000_000, compactAt: 1_000_000, percent: 12, parts: { system: 30_000, user: 20_000, model: 40_000, files: 20_000, commands: 10_000, search: 0, images: 0, other: 0 } },
   tokens: { input: 0, cacheRead: 0, cacheWrite: 0, output: 0, total: 0 },
   subagentTokens: 0,
   speed: { recent: 48, session: 41 },

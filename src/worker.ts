@@ -6,6 +6,8 @@ import os from 'node:os'
 import path from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { demoResources, demoSnapshot } from './demo'
+import { canonicalModel, catalogLimits, claudeCompactAt, claudeWindow, claudeWindowInfo, type ClaudeWindowSources, claudeWindowChoice, withWindow } from './claude-window'
+import { codexChosen, codexCompactAt, codexCompactLimit, codexLimits, withCodexWindow, type CodexLimit } from './codex-window'
 import { focusedSessionIds } from './focus'
 import { UsageHistory } from './history'
 import { asLang, detectLang, fmtTokensIn, strings, type Lang } from './i18n'
@@ -37,8 +39,10 @@ type Track = {
 }
 
 const home = os.homedir()
-const claudeRoot = path.join(process.env.CLAUDE_CONFIG_DIR || path.join(home, '.claude'), 'projects')
-const codexRoot = path.join(process.env.CODEX_HOME || path.join(home, '.codex'), 'sessions')
+const claudeHome = process.env.CLAUDE_CONFIG_DIR || path.join(home, '.claude')
+const claudeRoot = path.join(claudeHome, 'projects')
+const codexHome = process.env.CODEX_HOME || path.join(home, '.codex')
+const codexRoot = path.join(codexHome, 'sessions')
 /** Orca data folder on Windows, macOS and Linux. */
 export function orcaDataDir(platform: string = process.platform, env: Record<string, string | undefined> = process.env, homeDir = home): string {
   if (env.ORCA_USER_DATA_PATH) return env.ORCA_USER_DATA_PATH
@@ -238,6 +242,111 @@ async function refreshTitles(orca: OrcaWorkerApi): Promise<boolean> {
   }
 }
 
+async function readJson(file: string): Promise<unknown> {
+  try {
+    return JSON.parse(await fsp.readFile(file, 'utf8'))
+  } catch {
+    return null
+  }
+}
+
+/** Claude Code's settings and model catalog, re-read at most every 30 s. */
+let claudeConfig: { at: number; user: unknown; limits: Map<string, number>; projects: Map<string, unknown[]> } | null = null
+async function loadClaudeConfig(cwds: string[]): Promise<NonNullable<typeof claudeConfig>> {
+  if (claudeConfig && Date.now() - claudeConfig.at < 30_000) return claudeConfig
+  const catalogDir = path.join(claudeHome, 'cache', 'model-catalog')
+  let limits = new Map<string, number>()
+  let newest = 0
+  for (const name of await listDir(catalogDir)) {
+    if (!/-cc\.json$/.test(name)) continue
+    const m = await mtimeOf(path.join(catalogDir, name))
+    if (m <= newest) continue
+    const found = catalogLimits(await readJson(path.join(catalogDir, name)))
+    if (found.size) { limits = found; newest = m }
+  }
+  const projects = new Map<string, unknown[]>()
+  for (const cwd of new Set(cwds)) {
+    projects.set(cwd, [await readJson(path.join(cwd, '.claude', 'settings.json')), await readJson(path.join(cwd, '.claude', 'settings.local.json'))])
+  }
+  claudeConfig = { at: Date.now(), user: await readJson(path.join(claudeHome, 'settings.json')), limits, projects }
+  return claudeConfig
+}
+
+async function readText(file: string): Promise<string | null> {
+  try {
+    return await fsp.readFile(file, 'utf8')
+  } catch {
+    return null
+  }
+}
+
+/** Codex homes: Orca runs Codex with its own home per account; plain Codex uses ~/.codex. */
+async function codexHomes(): Promise<string[]> {
+  const accounts = path.join(orcaData, 'codex-accounts')
+  const orcaHomes = (await listDir(accounts)).map((a) => path.join(accounts, a, 'home'))
+  const out: string[] = []
+  for (const h of [...orcaHomes, codexHome]) if (await mtimeOf(path.join(h, 'config.toml'))) out.push(h)
+  return out
+}
+
+/** Settings files that decide a chat's window: the user's, then its folder's. */
+const claudeSources = (config: Awaited<ReturnType<typeof loadClaudeConfig>>, cwd: string | null): ClaudeWindowSources =>
+  ({ settings: [config.user, ...(cwd ? config.projects.get(cwd) ?? [] : [])], limits: config.limits })
+
+/** Codex's chosen window and model limits, re-read at most every 30 s. */
+let codexConfig: { at: number; chosen: number | 'auto'; compactLimit: number | null; limits: Map<string, CodexLimit> } | null = null
+async function loadCodexConfig(): Promise<NonNullable<typeof codexConfig>> {
+  if (codexConfig && Date.now() - codexConfig.at < 30_000) return codexConfig
+  const homes = await codexHomes()
+  let limits = new Map<string, CodexLimit>()
+  for (const h of [...homes, codexHome]) {
+    limits = codexLimits(await readJson(path.join(h, 'models_cache.json')))
+    if (limits.size) break
+  }
+  const config = homes[0] ? await readText(path.join(homes[0], 'config.toml')) : null
+  codexConfig = { at: Date.now(), chosen: codexChosen(config), compactLimit: codexCompactLimit(config), limits }
+  return codexConfig
+}
+
+/** Writes a file through a temporary copy, so a crash never leaves it half written. */
+async function writeSafely(file: string, text: string): Promise<void> {
+  const tmp = `${file}.session-panel-${process.pid}.tmp`
+  await fsp.writeFile(tmp, text, 'utf8')
+  await fsp.rename(tmp, file)
+}
+
+/** Saves "Autocompact at" where the agent itself keeps it. */
+async function setWindow(input: unknown): Promise<{ ok: boolean }> {
+  const { agent, model, value } = (input ?? {}) as { agent?: unknown; model?: unknown; value?: unknown }
+  if ((agent !== 'claude' && agent !== 'codex') || typeof model !== 'string' || !model) return { ok: false }
+  if (value !== 'auto' && !(typeof value === 'number' && Number.isInteger(value) && value >= 100_000)) return { ok: false }
+  try {
+    if (agent === 'claude') {
+      const config = await loadClaudeConfig([])
+      const id = canonicalModel(model, config.limits)
+      const limit = config.limits.get(id)
+      if (!limit || (value !== 'auto' && value > limit)) return { ok: false }
+      const file = path.join(claudeHome, 'settings.json')
+      await writeSafely(file, withWindow(await readText(file), id, value))
+    } else {
+      const limit = (await loadCodexConfig()).limits.get(model)?.limit
+      if (!limit || (value !== 'auto' && value > limit)) return { ok: false }
+      for (const h of await codexHomes()) {
+        const file = path.join(h, 'config.toml')
+        await writeSafely(file, withCodexWindow(await readText(file), value))
+      }
+    }
+  } catch (error) {
+    windowLog(`window.set failed: ${error instanceof Error ? error.message : String(error)}`)
+    return { ok: false }
+  }
+  claudeConfig = null
+  codexConfig = null
+  snapshot = { ...snapshot, updatedAt: 0 }
+  return { ok: true }
+}
+let windowLog: (message: string) => void = () => {}
+
 async function claudeWindowSetting(orca: OrcaWorkerApi): Promise<number> {
   try {
     const v = await orca.settings.get('claudeContextWindow')
@@ -341,6 +450,30 @@ async function runTick(orca: OrcaWorkerApi): Promise<void> {
       titles,
       now,
       claudeWindow: await claudeWindowSetting(orca),
+      windowChoiceFor: await (async () => {
+        const claude = await loadClaudeConfig(sessions.flatMap((s) => (s.agent === 'claude' && s.cwd ? [s.cwd] : [])))
+        const codex = await loadCodexConfig()
+        return (s: SessionState) => {
+          if (s.agent === 'claude') return claudeWindowChoice(s.model, claude.user, s.cwd ? claude.projects.get(s.cwd) ?? [] : [], claude.limits)
+          const lim = s.model ? codex.limits.get(s.model) : undefined
+          if (!s.model || !lim) return null
+          const chosen = typeof codex.chosen === 'number' ? Math.min(codex.chosen, lim.limit) : 'auto'
+          return { model: s.model, chosen, auto: lim.auto, limit: lim.limit, newChatsOnly: true }
+        }
+      })(),
+      compactAtFor: await (async () => {
+        const codex = await loadCodexConfig()
+        const claude = await loadClaudeConfig(sessions.flatMap((s) => (s.agent === 'claude' && s.cwd ? [s.cwd] : [])))
+        return (s: SessionState, window: number) => {
+          if (s.agent !== 'claude') return codexCompactAt(window, (s.model && codex.limits.get(s.model)?.percent) || undefined, codex.compactLimit)
+          const info = claudeWindowInfo(s.model, claudeSources(claude, s.cwd), s.maxContext > 200_000)
+          return info && info.window === window ? info.compactAt : claudeCompactAt(window)
+        }
+      })(),
+      claudeWindowFor: await (async () => {
+        const config = await loadClaudeConfig(sessions.flatMap((s) => (s.agent === 'claude' && s.cwd ? [s.cwd] : [])))
+        return (model: string | null, cwd: string | null, maxContext = 0) => claudeWindow(model, claudeSources(config, cwd), maxContext > 200_000)
+      })(),
       recentHours: 8 * 24
     })
     const storageError = !loaded || !(await history.save(orca.storage))
@@ -439,6 +572,12 @@ export default function activate(orca: OrcaWorkerApi): void {
     lang = next
     resourcesCache = null
     postStatus(orca, snapshot.chats, Date.now())
+  })
+  windowLog = (message) => orca.log(message)
+  orca.panels.handle('window.set', async (input) => {
+    const result = await setWindow(input)
+    if (result.ok) void tick(orca)
+    return result
   })
   orca.panels.handle('demo.set', (input) => {
     // "en", "ru", or "en:resources" to draw the Resources tab with made up data.

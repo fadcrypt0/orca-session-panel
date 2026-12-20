@@ -309,3 +309,157 @@ test('a usage-limit error reply does not reset the context to zero', () => {
   assert.equal(s.model, 'claude-opus-5-5')
   assert.equal(s.requests, 1)
 })
+
+test('the Claude context window is the one Claude Code reports: settings, else its auto rule', async () => {
+  const { claudeWindow, catalogLimits } = await import('../src/claude-window')
+  const limits = catalogLimits({ catalog: { config: { models: [
+    { id: 'claude-opus-5-5', runtime: { max_input_tokens: 1_000_000 } },
+    { id: 'claude-sonnet-5-5', runtime: { max_input_tokens: 1_000_000 } },
+    { id: 'claude-haiku-5-5', runtime: { max_input_tokens: 200_000 } }] } } })
+  const user = { modelSettings: { 'claude-opus-5-5': { autoCompactWindow: 1_000_000 } } }
+  const w = (model: string, ...project: unknown[]) => claudeWindow(model, { settings: [user, ...project], limits })
+  assert.equal(w('claude-sonnet-5-5'), 400_000, 'auto on a 1M model is 400K, as Orca shows')
+  assert.equal(w('claude-opus-5-5'), 1_000_000, 'set with /autocompact')
+  assert.equal(w('claude-opus-5-5[1m]'), 1_000_000)
+  assert.equal(w('claude-haiku-5-5'), 200_000, 'auto on a smaller model is its own limit')
+  assert.equal(w('claude-sonnet-5-5', { autoCompactWindow: '600k' }), 600_000, 'project settings win')
+  assert.equal(w('claude-opus-5-5', { modelSettings: { 'claude-opus-5-5': { autoCompactWindow: 'auto' } } }), 400_000)
+  assert.equal(w('claude-sonnet-5-5', { env: { CLAUDE_CODE_AUTO_COMPACT_WINDOW: '2M' } }), 1_000_000, 'never above the model limit')
+  assert.equal(w('claude-unknown-9'), null, 'unknown model: the caller keeps its fallback')
+  assert.equal(w('<synthetic>'), null)
+
+  const s = newSession('claude', 'c', 'p')
+  s.model = 'claude-sonnet-5-5'
+  s.context = 183_700
+  s.maxContext = 183_700
+  const [chat] = buildChats({ sessions: [s], readings: [], titles: new Map(), now: Date.now(), claudeWindow: 0, recentHours: 48,
+    openIds: new Set(['c']), claudeWindowFor: (model) => w(model ?? '') })
+  assert.equal(chat.context?.window, 400_000)
+  assert.equal(chat.context?.percent, 45.9)
+})
+
+test('"Autocompact at": options from the model limit, saved like /autocompact, other settings untouched', async () => {
+  const { withWindow, claudeWindowChoice, windowPresets } = await import('../src/claude-window')
+  const { withCodexWindow, codexChosen, codexLimits } = await import('../src/codex-window')
+  assert.deepEqual(windowPresets(1_000_000), [1_000_000, 500_000, 400_000, 300_000, 200_000])
+  assert.deepEqual(windowPresets(200_000), [200_000])
+  assert.deepEqual(windowPresets(872_000), [872_000, 500_000, 400_000, 300_000, 200_000])
+
+  const original = '{\n    "theme": "dark",\n    "hooks": { "Stop": [] },\n    "modelSettings": { "claude-opus-5-5": { "autoCompactWindow": 1000000, "effortLevel": "high" } }\n}\n'
+  const set = JSON.parse(withWindow(original, 'claude-sonnet-5-5', 500_000))
+  assert.equal(set.modelSettings['claude-sonnet-5-5'].autoCompactWindow, 500_000)
+  assert.equal(set.modelSettings['claude-opus-5-5'].effortLevel, 'high')
+  assert.deepEqual(set.hooks, { Stop: [] })
+  assert.ok(withWindow(original, 'x', 'auto').startsWith('{\n    "theme"'), 'keeps the indent')
+  const auto = JSON.parse(withWindow(original, 'claude-opus-5-5', 'auto'))
+  assert.deepEqual(auto.modelSettings, { 'claude-opus-5-5': { effortLevel: 'high' } })
+  assert.equal(JSON.parse(withWindow('{"modelSettings":{"m":{"autoCompactWindow":1}}}', 'm', 'auto')).modelSettings, undefined)
+  assert.throws(() => withWindow('{broken', 'm', 400_000), undefined, 'a broken file is never replaced')
+  assert.equal(JSON.parse(withWindow(null, 'm', 400_000)).modelSettings.m.autoCompactWindow, 400_000)
+
+  const limits = new Map([['claude-sonnet-5-5', 1_000_000]])
+  assert.deepEqual(claudeWindowChoice('claude-sonnet-5-5', {}, [], limits), { model: 'claude-sonnet-5-5', chosen: 'auto', auto: 400_000, limit: 1_000_000 })
+  assert.equal(claudeWindowChoice('claude-sonnet-5-5', { modelSettings: { 'claude-sonnet-5-5': { autoCompactWindow: '500k' } } }, [], limits)?.chosen, 500_000)
+  assert.equal(claudeWindowChoice('claude-sonnet-5-5', {}, [{ autoCompactWindow: 300_000 }], limits)?.lockedBy, 'project')
+  assert.equal(claudeWindowChoice('claude-new-6', {}, [], limits), null, 'unknown limit: no choice offered')
+
+  const toml = 'notify = ["x"]\r\nmodel = "gpt-6.3-astra"\r\nsandbox_mode = "workspace-write"\r\n[tools.update_plan]\r\nenabled = true\r\n'
+  const with500 = withCodexWindow(toml, 500_000)
+  assert.equal(with500, 'notify = ["x"]\r\nmodel = "gpt-6.3-astra"\r\nmodel_context_window = 500000\r\nsandbox_mode = "workspace-write"\r\n[tools.update_plan]\r\nenabled = true\r\n')
+  assert.equal(codexChosen(with500), 500_000)
+  assert.equal(withCodexWindow(with500, 872_000).includes('model_context_window = 872000\r\n'), true)
+  assert.equal(withCodexWindow(with500, 'auto'), toml)
+  assert.equal(codexChosen(toml), 'auto')
+  assert.equal(withCodexWindow('[a]\nb = 1\n', 300_000), 'model_context_window = 300000\n[a]\nb = 1\n', 'top-level key goes before tables')
+  assert.deepEqual([...codexLimits({ models: [{ slug: 'gpt-6.3-astra', context_window: 272000, max_context_window: 872000 }, { slug: 'x' }] })],
+    [['gpt-6.3-astra', { auto: 272_000, limit: 872_000, percent: 95 }]])
+})
+
+test('the panel draws "Autocompact at" like Claude Desktop', async () => {
+  const { renderPanel } = await import('../src/view')
+  const c = newSession('claude', 'c', 'p')
+  c.model = 'claude-opus-5-5'
+  c.context = 393_500
+  c.maxContext = 393_500
+  const [chat] = buildChats({ sessions: [c], readings: [], titles: new Map(), now: Date.now(), claudeWindow: 0, recentHours: 48,
+    openIds: new Set(['c']), claudeWindowFor: () => 1_000_000,
+    windowChoiceFor: () => ({ model: 'claude-opus-5-5', chosen: 1_000_000, auto: 400_000, limit: 1_000_000 }) })
+  const html = renderPanel({ chats: [chat], loading: false, updatedAt: Date.now() }, ['c'], Date.now())
+  assert.ok(html.includes('Автосжатие при'))
+  assert.ok(html.includes('<option value="1000000" selected>1 млн</option>'), html.match(/<select[\s\S]*?<\/select>/)?.[0])
+  assert.ok(html.includes('<option value="500000">500 тыс.</option>'))
+  assert.ok(html.includes('<option value="400000" disabled>400 тыс. · сжатие начнётся сразу</option>'))
+  assert.ok(html.includes('Автоматически (400 тыс.)'))
+})
+
+test('free context ends where the agent compacts, like /context: Claude 33K early, Codex at 90%', async () => {
+  const { claudeCompactAt } = await import('../src/claude-window')
+  const { codexCompactAt, codexCompactLimit, codexLimits } = await import('../src/codex-window')
+  // Claude Code docs: auto 400K compacts at about 367K, 1M at about 967K.
+  assert.equal(claudeCompactAt(400_000), 367_000)
+  assert.equal(claudeCompactAt(1_000_000), 967_000)
+  // Codex reports 95% of the configured window and compacts at 90% of it (openai/codex ModelInfo).
+  assert.equal(codexCompactAt(828_400), 784_800, '872K window')
+  assert.equal(codexCompactAt(258_400), 244_800, '272K window')
+  assert.equal(codexCompactAt(475_000), 450_000, '500K window')
+  assert.equal(codexCompactAt(828_400, 95, 600_000), 600_000, 'model_auto_compact_token_limit only lowers it')
+  assert.equal(codexCompactAt(828_400, 95, 900_000), 784_800)
+  assert.equal(codexCompactLimit('model = "x"\nmodel_auto_compact_token_limit = 600_000 # mine\n'), 600_000)
+  assert.equal(codexCompactLimit('model = "x"\n'), null)
+  assert.equal(codexLimits({ models: [{ slug: 'm', context_window: 1, effective_context_window_percent: 90 }] }).get('m')?.percent, 90)
+
+  const claude = newSession('claude', 'c', 'p')
+  claude.model = 'claude-sonnet-5-5'
+  claude.context = 100_000
+  const gpt = newSession('codex', 'g', 'p')
+  gpt.model = 'gpt-6.3-astra'
+  gpt.context = 100_000
+  gpt.contextWindow = 828_400
+  const chats = buildChats({ sessions: [claude, gpt], readings: [], titles: new Map(), now: Date.now(), claudeWindow: 0, recentHours: 48,
+    openIds: new Set(['c', 'g']), claudeWindowFor: () => 400_000 })
+  const byId = new Map(chats.map((c) => [c.sessionId, c]))
+  assert.equal(byId.get('c')?.context?.compactAt, 367_000)
+  assert.equal(byId.get('c')?.context?.window, 400_000, 'the window itself stays what Claude Code and Orca show')
+  assert.equal(byId.get('g')?.context?.compactAt, 784_800)
+  assert.equal(byId.get('g')?.context?.window, 828_400)
+
+  const html = renderPanel({ chats: [byId.get('c')!], loading: false, updatedAt: Date.now() }, ['c'], Date.now())
+  const row = (name: string) => html.match(new RegExp(`${name}</span>\\s*<span class="val">([^<]*)</span>\\s*<span class="pct">([^<]*)</span>`))?.slice(1)
+  assert.deepEqual(row('Свободно'), ['267,0 тыс.', '67 %'], html)
+  assert.deepEqual(row('Запас до сжатия'), ['33,0 тыс.', '8,3 %'])
+  assert.ok(html.includes('class="reserve" style="margin-left:auto;width:8.25%"'), 'the reserve sits at the end of the bar')
+  assert.match(html, /100[,0]* тыс\. \/ 400[,0]* тыс\./)
+})
+
+test('every window and compaction point matches what Claude Code /context printed for that model', async () => {
+  const { catalogLimits, claudeWindowInfo } = await import('../src/claude-window')
+  // The catalog as Claude Code caches it: 4.6 models list 1M, Haiku 4.5 lists 200K.
+  const limits = catalogLimits({ catalog: { config: { models: [
+    ...['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-fable-5-2', 'claude-opus-4-8', 'claude-opus-4-6', 'claude-sonnet-4-6']
+      .map((id) => ({ id, runtime: { max_input_tokens: 1_000_000 } })),
+    { id: 'claude-haiku-4-5-20251001', runtime: { max_input_tokens: 200_000 } }] } } })
+  const info = (model: string, setting?: unknown, wide = false) =>
+    claudeWindowInfo(model, { settings: setting === undefined ? [] : [{ modelSettings: { [model.replace(/\[1m\]$/, '')]: { autoCompactWindow: setting } } }], limits }, wide)
+  // [model, chosen, "[1m]", window, free space ends at] from `claude -p /context --model ...`
+  const cases: [string, unknown, boolean, number, number][] = [
+    ['claude-sonnet-5-5', undefined, false, 400_000, 367_000],
+    ['claude-haiku-5-5', undefined, false, 400_000, 367_000],
+    ['claude-fable-5-2', undefined, false, 400_000, 367_000],
+    ['claude-opus-5-5', 'auto', false, 400_000, 367_000],
+    ['claude-opus-5-5', 1_000_000, false, 1_000_000, 967_000],
+    ['claude-opus-5-5', '300k', false, 300_000, 267_000],
+    ['claude-opus-5-5', 250_000, false, 250_000, 217_000],
+    ['claude-sonnet-4-6', undefined, false, 200_000, 167_000],
+    ['claude-opus-4-6', undefined, false, 200_000, 167_000],
+    ['claude-opus-4-6[1m]', undefined, false, 1_000_000, 1_000_000],
+    ['claude-sonnet-4-6', undefined, true, 1_000_000, 1_000_000],
+    ['claude-opus-4-6[1m]', '1m', false, 1_000_000, 967_000],
+    ['claude-haiku-4-5-20251001', undefined, false, 200_000, 200_000],
+    ['claude-haiku-4-5-20251001', '150k', false, 150_000, 117_000],
+    ['claude-haiku-4-5-20251001', '200k', false, 200_000, 167_000],
+    ['claude-opus-5-5', '200', false, 200_000, 167_000],
+    ['claude-opus-5-5', 50_000, false, 100_000, 67_000]
+  ]
+  for (const [model, setting, wide, window, compactAt] of cases)
+    assert.deepEqual(info(model, setting, wide), { window, compactAt }, `${model} ${String(setting)}${wide ? ' [1m]' : ''}`)
+})

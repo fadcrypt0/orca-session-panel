@@ -1,9 +1,11 @@
 // Counts from Claude Code and Codex history lines. No Node APIs and no network: only parsing
 // and arithmetic, so tests can cover it.
-import type { AgentKind, ChatView, PlanTask } from './protocol'
+import type { AgentKind, ChatView, PlanTask, WindowChoiceView } from './protocol'
 import { allocateLimits, limitWindows, type History, type LimitKind, type Reading } from './limits'
 import { callCommand, commandMix, scriptMix, type Mix } from './commands'
 import { codePlanArgs, textPlan } from './plan'
+import { claudeCompactAt } from './claude-window'
+import { codexCompactAt } from './codex-window'
 export { limitWindows, limitView, type LimitKind, type Reading } from './limits'
 
 // An interrupted process can leave a transcript with no final turn event.
@@ -536,15 +538,22 @@ export function speedSamples(s: SessionState): { at: number; tokens: number; sec
   return [...s.msgs.values()].map((m) => ({ at: m.last, tokens: m.output, seconds: (m.last - m.start) / 1000 }))
 }
 
-export function contextWindowFor(s: SessionState, override: number): number {
+/** `fromClaude`: the window Claude Code itself uses for this chat (see claude-window.ts). */
+export function contextWindowFor(s: SessionState, override: number, fromClaude: number | null = null): number {
   if (override > 0) return override
   const model = (s.model ?? '').toLowerCase()
   // Codex reports the usable window itself (95% of the model's, or of model_context_window).
   if (s.contextWindow) return s.contextWindow
+  // A bigger context than the window means it was changed during the chat: show the full model size.
+  if (fromClaude) return s.maxContext > fromClaude ? Math.max(1_000_000, fromClaude) : fromClaude
   let window = model.includes('opus') || model.includes('[1m]') ? 1_000_000 : 200_000
   if (s.maxContext > window) window = 1_000_000
   return window
 }
+
+/** Claude Code compacts 33K before the end of its window; Codex at 90% of the configured window. */
+const defaultCompactAt = (s: SessionState, window: number): number =>
+  s.agent === 'claude' ? claudeCompactAt(window) : codexCompactAt(window)
 
 const weightOf = (s: SessionState): Map<number, number> =>
   s.agent === 'codex' && !s.codexHasRecords ? s.fallbackBuckets : s.buckets
@@ -579,6 +588,12 @@ export type BuildInput = {
   titles: Map<string, string>
   now: number
   claudeWindow: number
+  /** Claude Code's own window for a model in a chat folder, when it can be read. */
+  claudeWindowFor?: (model: string | null, cwd: string | null, maxContext?: number) => number | null
+  /** "Autocompact at" for a chat, when the model's limit is known. */
+  windowChoiceFor?: (s: SessionState) => WindowChoiceView | null
+  /** Tokens at which the agent compacts this chat, given its window (default: each agent's rule). */
+  compactAtFor?: (s: SessionState, window: number) => number
   /** How many hours back a chat stays in the list. */
   recentHours: number
   history?: Map<string, History>
@@ -632,7 +647,9 @@ export function buildChats(input: BuildInput): ChatView[] {
         tokens.cacheWrite += c.tokens.cacheWrite
         tokens.output += c.tokens.output
       }
-      const window = contextWindowFor(s, s.agent === 'claude' ? input.claudeWindow : 0)
+      const window = s.agent === 'claude'
+        ? contextWindowFor(s, input.claudeWindow, input.claudeWindowFor?.(s.model, s.cwd, s.maxContext) ?? null)
+        : contextWindowFor(s, 0)
       const reportedDone = (input.doneAt?.get(s.sessionId) ?? 0) >= (s.lastAt ?? Infinity)
       const inactive = s.lastAt !== null && now - s.lastAt >= INACTIVE_PLAN_MS && !input.runningIds?.has(s.sessionId)
       const hidePlan = reportedDone || inactive
@@ -648,12 +665,13 @@ export function buildChats(input: BuildInput): ChatView[] {
         lastAt: s.lastAt,
         prompts: s.prompts,
         requests: s.requests,
-        context: s.context === null ? null : { used: s.context, window, percent: Math.min(100, Math.round((s.context / window) * 1000) / 10), parts: contextParts(s) },
+        context: s.context === null ? null : { used: s.context, window, compactAt: Math.min(window, input.compactAtFor?.(s, window) ?? defaultCompactAt(s, window)), percent: Math.min(100, Math.round((s.context / window) * 1000) / 10), parts: contextParts(s) },
         tokens: { ...tokens, total: tokens.input + tokens.cacheRead + tokens.cacheWrite + tokens.output },
         subagentTokens: subTokens,
         speed: { recent: speedOf(samples.slice(-5)), session: speedOf(samples) },
         plan: hidePlan ? null : s.plan,
         ...(!hidePlan && !s.planSource && s.currentTask ? { currentTask: s.currentTask } : {}),
+        ...((choice) => (choice ? { windowChoice: choice } : {}))(input.windowChoiceFor?.(s) ?? null),
         limits: {
           fiveHour: limits[s.agent].fiveHour(s.sessionId, history?.fiveHour),
           week: limits[s.agent].week(s.sessionId, history?.week)

@@ -41,6 +41,8 @@ export type ChatView = {
   context: {
     used: number
     window: number
+    /** Tokens at which the agent compacts the chat (Claude Code: window - 33K; Codex: 90% of its window). */
+    compactAt: number
     percent: number
     /** Approximate breakdown of used context (tokens, sums to used). */
     parts: { system: number; user: number; model: number; files: number; commands: number; search: number; images: number; other: number }
@@ -54,6 +56,22 @@ export type ChatView = {
   plan: { tasks: PlanTask[]; at: number } | null
   /** An active GPT request when the assistant hasn't supplied a plan. */
   currentTask?: string
+  /** "Autocompact at" for this chat's model, when its limit is known. */
+  windowChoice?: WindowChoiceView
+}
+
+export type WindowChoiceView = {
+  /** Model id as the agent's settings name it. */
+  model: string
+  chosen: number | 'auto'
+  /** What "auto" means for this model. */
+  auto: number
+  /** The largest window the model allows. */
+  limit: number
+  /** A project setting overrides the choice (Claude). */
+  lockedBy?: 'project'
+  /** Codex reads the setting when a chat starts. */
+  newChatsOnly?: boolean
 }
 
 export type Snapshot = {
@@ -94,6 +112,8 @@ declare module 'orca' {
     'lang.set': { input: 'ru' | 'en'; output: void }
     /** Demo mode with made up data (for screenshots); a language turns it on in that language. */
     'demo.set': { input: boolean | 'ru' | 'en' | 'ru:resources' | 'en:resources'; output: void }
+    /** Saves "Autocompact at" in the agent's own settings (Claude settings.json, Codex config.toml). */
+    'window.set': { input: { agent: AgentKind; model: string; value: number | 'auto' }; output: { ok: boolean } }
   }
   interface PluginPanelEvents {
     /** The worker pushes new numbers when something changes. */

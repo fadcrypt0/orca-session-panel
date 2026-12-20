@@ -40,6 +40,7 @@ export function demoSnapshot(now: number, lang: Lang): Snapshot {
     context: {
       used: 184_000,
       window: 1_000_000,
+      compactAt: 967_000,
       percent: 18.4,
       parts: { system: 31_000, user: 9_000, model: 38_000, files: 64_000, commands: 27_000, search: 15_000, images: 0, other: 0 }
     },
@@ -73,6 +74,7 @@ export function demoSnapshot(now: number, lang: Lang): Snapshot {
     context: {
       used: 61_000,
       window: 400_000,
+      compactAt: 378_947,
       percent: 15.3,
       parts: { system: 14_000, user: 4_000, model: 16_000, files: 18_000, commands: 9_000, search: 0, images: 0, other: 0 }
     },

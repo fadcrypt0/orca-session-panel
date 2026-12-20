@@ -2,6 +2,7 @@
 // start() wires it to Orca.
 import { asLang, dec, detectLang, fmtAgoLang, fmtBytesLang, fmtInLang, fmtTokensIn, strings, type Lang } from './i18n'
 import { focusedSessionIds } from './focus'
+import { claudeCompactAt, windowPresets } from './claude-window'
 import type { ChatView, LimitView, ResourcesView, Snapshot } from './protocol'
 
 let lang: Lang = 'ru'
@@ -15,7 +16,7 @@ export const getLang = (): Lang => lang
 
 export type Tab = 'session' | 'resources'
 
-export type Segment = { label: string; value: string; percent: number; color: string }
+export type Segment = { label: string; value: string; percent: number; color: string; reserve?: boolean }
 
 const esc = (s: string): string =>
   s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c] as string)
@@ -45,7 +46,10 @@ export function contextSegments(c: ChatView): Segment[] {
   if (!ctx) return []
   const pct = (n: number) => (n / ctx.window) * 100
   const p = ctx.parts
-  const free = Math.max(0, ctx.window - ctx.used)
+  // Like Claude Code's /context: free space ends where the agent compacts, the rest is its reserve.
+  const compactAt = Math.min(ctx.window, ctx.compactAt ?? ctx.window)
+  const free = Math.max(0, compactAt - ctx.used)
+  const reserve = Math.max(0, ctx.window - Math.max(ctx.used, compactAt))
   const parts: [string, number, string][] = [
     [T.system, p.system, 'var(--c-system)'],
     [T.yourMessages, p.user, 'var(--c-user)'],
@@ -61,7 +65,8 @@ export function contextSegments(c: ChatView): Segment[] {
     ...parts
       .filter(([, n], i) => i < 3 || n > 0)
       .map(([label, n, color]) => ({ label, value: fmtTokens(n), percent: pct(n), color })),
-    { label: T.free, value: fmtTokens(free), percent: pct(free), color: '' }
+    { label: T.free, value: fmtTokens(free), percent: pct(free), color: '' },
+    ...(reserve > 0 ? [{ label: T.compactReserve, value: fmtTokens(reserve), percent: pct(reserve), color: '', reserve: true }] : [])
   ]
 }
 
@@ -86,8 +91,12 @@ export const fmtAgo = (ms: number): string => fmtAgoLang(lang, ms)
 
 function bar(segments: Segment[]): string {
   const parts = segments
-    .filter((s) => s.color && s.percent > 0)
-    .map((s) => `<i style="width:${Math.min(100, s.percent).toFixed(2)}%;background:${s.color}"></i>`)
+    .filter((s) => (s.color || s.reserve) && s.percent > 0)
+    .map((s) =>
+      s.reserve
+        ? `<i class="reserve" style="margin-left:auto;width:${Math.min(100, s.percent).toFixed(2)}%"></i>`
+        : `<i style="width:${Math.min(100, s.percent).toFixed(2)}%;background:${s.color}"></i>`
+    )
     .join('')
   return `<div class="bar">${parts}</div>`
 }
@@ -96,7 +105,7 @@ function legend(segments: Segment[]): string {
   return `<div class="legend">${segments
     .map(
       (s) => `<div class="row${s.color ? '' : ' free'}">
-  <span class="dot" style="background:${s.color || 'var(--free)'}"></span>
+  <span class="dot${s.reserve ? ' reserve' : ''}" style="background:${s.color || (s.reserve ? '' : 'var(--free)')}"></span>
   <span class="name" title="${esc(s.label)}">${esc(s.label)}</span>
   <span class="val">${esc(s.value)}</span>
   <span class="pct">${fmtPercent(s.percent)}</span>
@@ -125,6 +134,34 @@ function planSection(c: ChatView): string {
 </section>`
 }
 
+/** "1 млн", "500 тыс." / "1M", "500K": round sizes as Claude Desktop shows them. */
+function fmtSize(n: number): string {
+  if (n >= 1_000_000 && n % 1_000_000 === 0) return lang === 'ru' ? `${n / 1_000_000} млн` : `${n / 1_000_000}M`
+  return fmtTokensIn(lang, n, false)
+}
+
+
+/** "Autocompact at" like Claude Desktop. The options come from the model's limit, so a new model
+ * needs no change here. */
+function windowRow(c: ChatView): string {
+  const w = c.windowChoice
+  if (!w || !c.context) return ''
+  const used = c.context.used
+  const sizes = windowPresets(w.limit)
+  if (typeof w.chosen === 'number' && !sizes.includes(w.chosen)) sizes.push(w.chosen)
+  sizes.sort((a, b) => b - a)
+  const options = [
+    `<option value="auto"${w.chosen === 'auto' ? ' selected' : ''}>${T.autoWindow} (${fmtSize(w.auto)})</option>`,
+    ...sizes.map((v) => {
+      // Codex applies it to new chats only, so nothing compacts right away there.
+      const now = !w.newChatsOnly && claudeCompactAt(v) <= used
+      return `<option value="${v}"${w.chosen === v ? ' selected' : ''}${now && w.chosen !== v ? ' disabled' : ''}>${fmtSize(v)}${now ? ` · ${T.compactsNow}` : ''}</option>`
+    })
+  ].join('')
+  const note = w.lockedBy ? T.setByProject : w.newChatsOnly ? T.newChatsOnly : ''
+  return `<div class="acw"><span class="muted">${T.autocompactAt}</span><select id="acw" aria-label="${T.autocompactAt}" data-agent="${c.agent}" data-model="${esc(w.model)}"${w.lockedBy ? ' disabled' : ''}>${options}</select></div>${note ? `<p class="age muted">${note}</p>` : ''}`
+}
+
 function contextSection(c: ChatView): string {
   const ctx = c.context
   if (!ctx) return `<section><h2>${T.context}</h2><p class="muted">${T.noReply}</p></section>`
@@ -133,6 +170,7 @@ function contextSection(c: ChatView): string {
   <h2>${T.context}</h2>
   <div class="head"><b>${T.used}: ${fmtPercent(ctx.percent)}</b><span class="muted">${fmtTokens(ctx.used)} / ${fmtTokens(ctx.window)}</span></div>
   ${bar(segs)}
+  ${windowRow(c)}
   ${legend(segs)}
 </section>`
 }
@@ -306,6 +344,18 @@ export function start(): void {
     }
   }
 
+  // "Autocompact at": saved in the agent's own settings by the worker.
+  app.addEventListener('change', (e) => {
+    const select = e.target as HTMLSelectElement
+    if (select.id !== 'acw') return
+    const value = select.value === 'auto' ? 'auto' : Number(select.value)
+    const agent = select.dataset.agent === 'codex' ? 'codex' : 'claude'
+    select.disabled = true
+    void orca.plugin.request('window.set', { agent, model: select.dataset.model ?? '', value }, { timeoutMs: 15_000 })
+      .then((r) => { if (!r.ok) throw new Error('refused') })
+      .catch(() => { select.insertAdjacentHTML('afterend', `<p class="age warning">${T.saveFailed}</p>`) })
+      .finally(() => void refreshStats())
+  })
   orca.plugin.on('stats.changed', (payload) => {
     snap = payload
     draw()
