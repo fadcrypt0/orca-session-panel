@@ -5,7 +5,7 @@
 # - Run workflow: the same for a listed existing tag (e.g. "v0.2.0").
 #
 # Nothing is attached: Orca installs the plugin straight from the tagged source.
-# A release that already exists is left alone.
+# A release that already exists is left alone, also when another run made it a moment earlier.
 name: release
 
 on:
@@ -17,6 +17,11 @@ on:
       tag:
         description: "Existing tag to publish, e.g. v0.2.0"
         required: true
+
+# A push of main and of its tag start two runs at once: one at a time, so the second finds the release.
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 # Read-only by default; only this job may write, and it runs no script from the repository.
 permissions:
@@ -59,4 +64,5 @@ jobs:
             echo 'Install: `orca plugin install fadcrypt0/orca-session-panel`'
           } > body.md
           grep -q '[^[:space:]]' body.md
-          gh release create "$tag" --verify-tag --latest --title "Session $version" --notes-file body.md
+          gh release create "$tag" --verify-tag --latest --title "Session $version" --notes-file body.md ||
+            gh release view "$tag" > /dev/null
