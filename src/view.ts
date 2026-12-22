@@ -140,8 +140,11 @@ function fmtSize(n: number): string {
   return fmtTokensIn(lang, n, false)
 }
 
+/** The size as /autocompact takes it: "auto", "1M", "500k". */
+const commandSize = (v: number | 'auto'): string => (v === 'auto' ? v : v % 1_000_000 === 0 ? `${v / 1_000_000}M` : `${v / 1000}k`)
 
-/** "Autocompact at" like Claude Desktop. The options come from the model's limit, so a new model
+/** "Autocompact at" like Claude Desktop. A running Claude chat keeps the window it started with when
+ * the settings file changes (checked with /context); only /autocompact inside it changes that. The options come from the model's limit, so a new model
  * needs no change here. */
 function windowRow(c: ChatView): string {
   const w = c.windowChoice
@@ -158,7 +161,7 @@ function windowRow(c: ChatView): string {
       return `<option value="${v}"${w.chosen === v ? ' selected' : ''}${now && w.chosen !== v ? ' disabled' : ''}>${fmtSize(v)}${now ? ` · ${T.compactsNow}` : ''}</option>`
     })
   ].join('')
-  const note = w.lockedBy ? T.setByProject : w.newChatsOnly ? T.newChatsOnly : ''
+  const note = w.lockedBy === 'env' ? T.setByEnv : w.lockedBy ? T.setByProject : w.newChatsOnly ? T.newChatsOnly : w.notHere ? `${T.openChatCommand} <code>/autocompact ${commandSize(w.chosen)}</code>` : ''
   return `<div class="acw"><span class="muted">${T.autocompactAt}</span><select id="acw" aria-label="${T.autocompactAt}" data-agent="${c.agent}" data-model="${esc(w.model)}"${w.lockedBy ? ' disabled' : ''}>${options}</select></div>${note ? `<p class="age muted">${note}</p>` : ''}`
 }
 
@@ -294,7 +297,20 @@ export function start(): void {
     draw()
   }
 
+  // While the "Autocompact at" list is open a redraw would close it. Its closing without a choice
+  // sends no event, so the pause also ends by itself.
+  let choosingUntil = 0
+  let saveFailedUntil = 0
+  const onSelect = (e: Event): boolean => (e.target as HTMLElement | null)?.id === 'acw'
+  for (const type of ['pointerdown', 'keydown']) {
+    app.addEventListener(type, (e) => {
+      if (onSelect(e)) choosingUntil = (e as KeyboardEvent).key === 'Escape' ? 0 : Date.now() + 15_000
+    })
+  }
+  app.addEventListener('focusout', (e) => { if (onSelect(e)) choosingUntil = 0 })
+
   const draw = (): void => {
+    if (Date.now() < choosingUntil) return
     // Demo data carries its own language; the person's choice stays as it was.
     setLang(snap?.demo && snap.lang ? snap.lang : userLang)
     // A demo can ask for a tab (screenshots); the person's own choice stays as it was.
@@ -303,6 +319,7 @@ export function start(): void {
     if (html === lastHtml) return
     lastHtml = html
     app.innerHTML = html
+    if (Date.now() < saveFailedUntil) document.querySelector('.acw')?.insertAdjacentHTML('afterend', `<p class="age warning">${T.saveFailed}</p>`)
     for (const b of Array.from(document.querySelectorAll<HTMLButtonElement>('nav.tabs button[data-tab]'))) {
       b.addEventListener('click', () => {
         tab = b.dataset.tab === 'resources' ? 'resources' : 'session'
@@ -351,10 +368,15 @@ export function start(): void {
     const value = select.value === 'auto' ? 'auto' : Number(select.value)
     const agent = select.dataset.agent === 'codex' ? 'codex' : 'claude'
     select.disabled = true
-    void orca.plugin.request('window.set', { agent, model: select.dataset.model ?? '', value }, { timeoutMs: 15_000 })
-      .then((r) => { if (!r.ok) throw new Error('refused') })
-      .catch(() => { select.insertAdjacentHTML('afterend', `<p class="age warning">${T.saveFailed}</p>`) })
-      .finally(() => void refreshStats())
+    choosingUntil = 0
+    void orca.plugin.request('window.set', { agent, model: select.dataset.model ?? '', value }, { timeoutMs: 30_000 })
+      .then((r) => { saveFailedUntil = r.ok ? 0 : Date.now() + 10_000 }, () => { saveFailedUntil = Date.now() + 10_000 })
+      .then(refreshStats)
+      .then(() => {
+        // Show the saved choice even when the numbers are the same as before.
+        lastHtml = ''
+        draw()
+      })
   })
   orca.plugin.on('stats.changed', (payload) => {
     snap = payload

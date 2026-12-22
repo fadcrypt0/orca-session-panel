@@ -354,7 +354,7 @@ test('"Autocompact at": options from the model limit, saved like /autocompact, o
   const auto = JSON.parse(withWindow(original, 'claude-opus-5-5', 'auto'))
   assert.deepEqual(auto.modelSettings, { 'claude-opus-5-5': { effortLevel: 'high' } })
   assert.equal(JSON.parse(withWindow('{"modelSettings":{"m":{"autoCompactWindow":1}}}', 'm', 'auto')).modelSettings, undefined)
-  assert.throws(() => withWindow('{broken', 'm', 400_000), undefined, 'a broken file is never replaced')
+  assert.throws(() => withWindow('{broken', 'm', 400_000)) // a broken file is never replaced
   assert.equal(JSON.parse(withWindow(null, 'm', 400_000)).modelSettings.m.autoCompactWindow, 400_000)
 
   const limits = new Map([['claude-sonnet-5-5', 1_000_000]])

@@ -30,7 +30,9 @@ export function codePlanArgs(script: string): unknown {
         if (script[j] === '\\') {
           const e = script[++j]
           const map: Record<string, string> = { n: '\n', t: '\t', r: '', '0': '' }
-          if (e === 'u') { out += String.fromCharCode(parseInt(script.slice(j + 1, j + 5), 16) || 0x20); j += 4 }
+          const code = /^(?:u\{([0-9a-f]{1,6})\}|u([0-9a-f]{4})|x([0-9a-f]{2}))/i.exec(script.slice(j, j + 9))
+          const point = code ? parseInt(code[1] ?? code[2] ?? code[3], 16) : NaN
+          if (code && point <= 0x10ffff) { out += String.fromCodePoint(point); j += code[0].length - 1 }
           else out += map[e] ?? e
         } else out += script[j]
       }

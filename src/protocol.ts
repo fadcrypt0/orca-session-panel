@@ -68,8 +68,10 @@ export type WindowChoiceView = {
   auto: number
   /** The largest window the model allows. */
   limit: number
-  /** A project setting overrides the choice (Claude). */
-  lockedBy?: 'project'
+  /** A project setting or CLAUDE_CODE_AUTO_COMPACT_WINDOW overrides the choice (Claude). */
+  lockedBy?: 'project' | 'env'
+  /** This chat still works with the size it started with. */
+  notHere?: boolean
   /** Codex reads the setting when a chat starts. */
   newChatsOnly?: boolean
 }

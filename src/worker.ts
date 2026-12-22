@@ -6,11 +6,12 @@ import os from 'node:os'
 import path from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { demoResources, demoSnapshot } from './demo'
-import { canonicalModel, catalogLimits, claudeCompactAt, claudeWindow, claudeWindowInfo, type ClaudeWindowSources, claudeWindowChoice, withWindow } from './claude-window'
+import { canonicalModel, catalogLimits, claudeCompactAt, claudeWindowInfo, type ClaudeWindowInfo, type ClaudeWindowSources, claudeWindowChoice, openChatWindowInfo, withWindow } from './claude-window'
 import { codexChosen, codexCompactAt, codexCompactLimit, codexLimits, withCodexWindow, type CodexLimit } from './codex-window'
+import { COMMAND_SLACK_MS, readSettings, runningSession, settingAt, withSetting, type WindowSetting } from './running'
 import { focusedSessionIds } from './focus'
 import { UsageHistory } from './history'
-import { asLang, detectLang, fmtTokensIn, strings, type Lang } from './i18n'
+import { asLang, dec, detectLang, fmtTokensIn, strings, type Lang } from './i18n'
 import type { ChatView, ResourceRow, ResourcesView, Snapshot } from './protocol'
 import {
   addClaudeLine,
@@ -72,6 +73,8 @@ let running: Promise<void> | null = null
 const readErrors = new Set<string>()
 let lastSignature = ''
 let lang: Lang = detectLang(Intl.DateTimeFormat().resolvedOptions().locale, process.env.LANG)
+/** The person's language: a demo can draw in another one. */
+let userLang: Lang = lang
 let demo = false
 let demoTab: 'session' | 'resources' = 'session'
 const demoSnap = (now: number): Snapshot =>
@@ -117,6 +120,17 @@ async function* codexDays(fullScan: boolean): AsyncGenerator<string> {
   }
 }
 
+/** Transcripts of a chat's helpers, also those a workflow keeps in folders of its own. */
+async function subagentFiles(dir: string, depth = 0): Promise<string[]> {
+  const out: string[] = []
+  for (const name of await listDir(dir)) {
+    if (name.endsWith('.jsonl')) {
+      if (name !== 'journal.jsonl') out.push(path.join(dir, name))
+    } else if (depth < 3 && !name.includes('.')) out.push(...await subagentFiles(path.join(dir, name), depth + 1))
+  }
+  return out
+}
+
 async function discover(fullScan: boolean): Promise<void> {
   const since = Date.now() - LOOKBACK_MS
   for (const project of await listDir(claudeRoot)) {
@@ -129,12 +143,9 @@ async function discover(fullScan: boolean): Promise<void> {
         }
         continue
       }
-      const subDir = path.join(full, 'subagents')
-      for (const sub of await listDir(subDir)) {
-        if (!sub.endsWith('.jsonl')) continue
-        const subFile = path.join(subDir, sub)
+      for (const subFile of await subagentFiles(path.join(full, 'subagents'))) {
         if (!tracks.has(subFile) && (openIds.has(name) || (await mtimeOf(subFile)) >= since)) {
-          track(subFile, 'claude', newSession('claude', sub.slice(0, -6), project, name))
+          track(subFile, 'claude', newSession('claude', path.basename(subFile).slice(0, -6), project, name))
         }
       }
     }
@@ -244,16 +255,28 @@ async function refreshTitles(orca: OrcaWorkerApi): Promise<boolean> {
 
 async function readJson(file: string): Promise<unknown> {
   try {
-    return JSON.parse(await fsp.readFile(file, 'utf8'))
+    // Windows editors can start the file with a byte order mark.
+    return JSON.parse((await fsp.readFile(file, 'utf8')).replace(/^\uFEFF/, ''))
   } catch {
     return null
   }
 }
 
+async function readProjects(projects: Map<string, unknown[]>, cwds: string[]): Promise<void> {
+  for (const cwd of cwds) {
+    if (projects.has(cwd)) continue
+    projects.set(cwd, [await readJson(path.join(cwd, '.claude', 'settings.json')), await readJson(path.join(cwd, '.claude', 'settings.local.json'))])
+  }
+}
+
 /** Claude Code's settings and model catalog, re-read at most every 30 s. */
-let claudeConfig: { at: number; user: unknown; limits: Map<string, number>; projects: Map<string, unknown[]> } | null = null
+let claudeConfig: { at: number; user: unknown; userAt: number; limits: Map<string, number>; projects: Map<string, unknown[]> } | null = null
 async function loadClaudeConfig(cwds: string[]): Promise<NonNullable<typeof claudeConfig>> {
-  if (claudeConfig && Date.now() - claudeConfig.at < 30_000) return claudeConfig
+  if (claudeConfig && Date.now() - claudeConfig.at < 30_000) {
+    // A chat in a new folder doesn't wait for the next full read.
+    await readProjects(claudeConfig.projects, cwds)
+    return claudeConfig
+  }
   const catalogDir = path.join(claudeHome, 'cache', 'model-catalog')
   let limits = new Map<string, number>()
   let newest = 0
@@ -265,10 +288,9 @@ async function loadClaudeConfig(cwds: string[]): Promise<NonNullable<typeof clau
     if (found.size) { limits = found; newest = m }
   }
   const projects = new Map<string, unknown[]>()
-  for (const cwd of new Set(cwds)) {
-    projects.set(cwd, [await readJson(path.join(cwd, '.claude', 'settings.json')), await readJson(path.join(cwd, '.claude', 'settings.local.json'))])
-  }
-  claudeConfig = { at: Date.now(), user: await readJson(path.join(claudeHome, 'settings.json')), limits, projects }
+  await readProjects(projects, cwds)
+  const userFile = path.join(claudeHome, 'settings.json')
+  claudeConfig = { at: Date.now(), userAt: await mtimeOf(userFile), user: await readJson(userFile), limits, projects }
   return claudeConfig
 }
 
@@ -289,9 +311,68 @@ async function codexHomes(): Promise<string[]> {
   return out
 }
 
+/** The folder whose project settings apply to a chat. */
+const rootOf = (s: SessionState): string | null => s.root ?? s.cwd
+
+/** How the user's window setting changed over time, kept across restarts. */
+let windowSettings: WindowSetting[] = []
+let windowSettingsLoaded = false
+let windowSettingsSaved = ''
+const WINDOW_SETTINGS_KEY = 'claude-windows'
+/** Open Claude chats -> when their process started. */
+let startedAt = new Map<string, number>()
+
+const alive = (pid: number): boolean => {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return (error as { code?: string }).code === 'EPERM'
+  }
+}
+
+async function readRunning(): Promise<void> {
+  const dir = path.join(claudeHome, 'sessions')
+  const next = new Map<string, number>()
+  for (const name of await listDir(dir)) {
+    if (!/^\d+\.json$/.test(name)) continue
+    const s = runningSession(await readJson(path.join(dir, name)))
+    if (s && alive(s.pid)) next.set(s.sessionId, Math.max(s.startedAt, next.get(s.sessionId) ?? 0))
+  }
+  startedAt = next
+}
+
+async function rememberSetting(orca: OrcaWorkerApi, config: NonNullable<typeof claudeConfig>): Promise<void> {
+  try {
+    if (!windowSettingsLoaded) {
+      windowSettings = readSettings(await orca.storage.get(WINDOW_SETTINGS_KEY))
+      windowSettingsSaved = JSON.stringify(windowSettings)
+      windowSettingsLoaded = true
+    }
+    windowSettings = withSetting(windowSettings, config.user, config.userAt)
+    const text = JSON.stringify(windowSettings)
+    if (text === windowSettingsSaved) return
+    await orca.storage.set(WINDOW_SETTINGS_KEY, JSON.parse(text))
+    windowSettingsSaved = text
+  } catch {
+    // Orca's store is unavailable for a moment: the next pass tries again.
+  }
+}
+
+/** The user's settings as this chat knows them: an open chat keeps those it started with. */
+function userSettingsOf(config: NonNullable<typeof claudeConfig>, s: SessionState): unknown {
+  const started = startedAt.get(s.sessionId)
+  if (started === undefined) return config.user
+  return settingAt(windowSettings, Math.max(started, s.windowSetAt ? s.windowSetAt + COMMAND_SLACK_MS : 0)) ?? config.user
+}
+
+/** The window a chat works with now. */
+const windowOf = (config: NonNullable<typeof claudeConfig>, s: SessionState): ClaudeWindowInfo | null =>
+  openChatWindowInfo(s.model, claudeSources(config, s, userSettingsOf(config, s)), claudeSources(config, s, config.user), s.maxContext > 200_000)
+
 /** Settings files that decide a chat's window: the user's, then its folder's. */
-const claudeSources = (config: Awaited<ReturnType<typeof loadClaudeConfig>>, cwd: string | null): ClaudeWindowSources =>
-  ({ settings: [config.user, ...(cwd ? config.projects.get(cwd) ?? [] : [])], limits: config.limits })
+const claudeSources = (config: NonNullable<typeof claudeConfig>, s: SessionState, user: unknown): ClaudeWindowSources =>
+  ({ settings: [user, ...(config.projects.get(rootOf(s) ?? '') ?? [])], limits: config.limits })
 
 /** Codex's chosen window and model limits, re-read at most every 30 s. */
 let codexConfig: { at: number; chosen: number | 'auto'; compactLimit: number | null; limits: Map<string, CodexLimit> } | null = null
@@ -308,11 +389,19 @@ async function loadCodexConfig(): Promise<NonNullable<typeof codexConfig>> {
   return codexConfig
 }
 
-/** Writes a file through a temporary copy, so a crash never leaves it half written. */
-async function writeSafely(file: string, text: string): Promise<void> {
+/** Writes a file through a temporary copy, so a crash never leaves it half written. A link stays
+ * a link (settings kept in a dotfiles folder) and the file keeps its access rights. */
+async function writeSafely(link: string, text: string): Promise<void> {
+  const file = await fsp.realpath(link).catch(() => link)
+  const mode = await fsp.stat(file).then((s) => s.mode & 0o777, () => undefined)
   const tmp = `${file}.session-panel-${process.pid}.tmp`
-  await fsp.writeFile(tmp, text, 'utf8')
-  await fsp.rename(tmp, file)
+  try {
+    await fsp.writeFile(tmp, text, { encoding: 'utf8', mode })
+    await fsp.rename(tmp, file)
+  } catch (error) {
+    await fsp.rm(tmp, { force: true })
+    throw error
+  }
 }
 
 /** Saves "Autocompact at" where the agent itself keeps it. */
@@ -331,7 +420,9 @@ async function setWindow(input: unknown): Promise<{ ok: boolean }> {
     } else {
       const limit = (await loadCodexConfig()).limits.get(model)?.limit
       if (!limit || (value !== 'auto' && value > limit)) return { ok: false }
-      for (const h of await codexHomes()) {
+      const homes = await codexHomes()
+      // Codex works without a config.toml: the first choice creates it.
+      for (const h of homes.length ? homes : [codexHome]) {
         const file = path.join(h, 'config.toml')
         await writeSafely(file, withCodexWindow(await readText(file), value))
       }
@@ -340,11 +431,15 @@ async function setWindow(input: unknown): Promise<{ ok: boolean }> {
     windowLog(`window.set failed: ${error instanceof Error ? error.message : String(error)}`)
     return { ok: false }
   }
+  // A pass already running may have read the old settings: the next one must read them again.
+  await running
   claudeConfig = null
   codexConfig = null
   snapshot = { ...snapshot, updatedAt: 0 }
   return { ok: true }
 }
+/** One change at a time: two at once would overwrite each other. */
+let saving: Promise<unknown> = Promise.resolve()
 let windowLog: (message: string) => void = () => {}
 
 async function claudeWindowSetting(orca: OrcaWorkerApi): Promise<number> {
@@ -363,7 +458,7 @@ export function statusFor(chat: ChatView | undefined, l: Lang = lang): { text: s
   const parts: string[] = []
   if (chat.context) parts.push(`${T.ctxShort} ${Math.round(chat.context.percent)}%`)
   for (const [label, limit] of [[T.fiveShort, chat.limits.fiveHour], [T.weekShort, chat.limits.week]] as const) {
-    if (limit.current) parts.push(`${label} ≈${limit.current.chatPercent.toFixed(1)}%`)
+    if (limit.current) parts.push(`${label} ≈${dec(l, limit.current.chatPercent.toFixed(1))}%`)
   }
   const who = chat.agent === 'claude' ? 'Claude' : 'GPT'
   return {
@@ -439,6 +534,9 @@ async function runTick(orca: OrcaWorkerApi): Promise<void> {
 
     if (!changed && !snapshot.loading && now - snapshot.updatedAt < 30_000) return
     const sessions = [...tracks.values()].map((t) => t.state)
+    const roots = sessions.flatMap((s) => (s.agent === 'claude' ? [rootOf(s) ?? ''] : [])).filter(Boolean)
+    await rememberSetting(orca, await loadClaudeConfig(roots))
+    await readRunning()
     const loaded = await history.load(orca.storage, sessions.filter((s) => !s.parentId).map((s) => `${s.agent}:${s.sessionId}`))
     const chats = buildChats({
       sessions,
@@ -451,10 +549,15 @@ async function runTick(orca: OrcaWorkerApi): Promise<void> {
       now,
       claudeWindow: await claudeWindowSetting(orca),
       windowChoiceFor: await (async () => {
-        const claude = await loadClaudeConfig(sessions.flatMap((s) => (s.agent === 'claude' && s.cwd ? [s.cwd] : [])))
+        const claude = await loadClaudeConfig(roots)
         const codex = await loadCodexConfig()
         return (s: SessionState) => {
-          if (s.agent === 'claude') return claudeWindowChoice(s.model, claude.user, s.cwd ? claude.projects.get(s.cwd) ?? [] : [], claude.limits)
+          if (s.agent === 'claude') {
+            const wide = s.maxContext > 200_000
+            const choice = claudeWindowChoice(s.model, claude.user, claude.projects.get(rootOf(s) ?? '') ?? [], claude.limits, wide)
+            const notHere = windowOf(claude, s)?.window !== claudeWindowInfo(s.model, claudeSources(claude, s, claude.user), wide)?.window
+            return choice && notHere ? { ...choice, notHere } : choice
+          }
           const lim = s.model ? codex.limits.get(s.model) : undefined
           if (!s.model || !lim) return null
           const chosen = typeof codex.chosen === 'number' ? Math.min(codex.chosen, lim.limit) : 'auto'
@@ -463,16 +566,16 @@ async function runTick(orca: OrcaWorkerApi): Promise<void> {
       })(),
       compactAtFor: await (async () => {
         const codex = await loadCodexConfig()
-        const claude = await loadClaudeConfig(sessions.flatMap((s) => (s.agent === 'claude' && s.cwd ? [s.cwd] : [])))
+        const claude = await loadClaudeConfig(roots)
         return (s: SessionState, window: number) => {
           if (s.agent !== 'claude') return codexCompactAt(window, (s.model && codex.limits.get(s.model)?.percent) || undefined, codex.compactLimit)
-          const info = claudeWindowInfo(s.model, claudeSources(claude, s.cwd), s.maxContext > 200_000)
+          const info = windowOf(claude, s)
           return info && info.window === window ? info.compactAt : claudeCompactAt(window)
         }
       })(),
       claudeWindowFor: await (async () => {
-        const config = await loadClaudeConfig(sessions.flatMap((s) => (s.agent === 'claude' && s.cwd ? [s.cwd] : [])))
-        return (model: string | null, cwd: string | null, maxContext = 0) => claudeWindow(model, claudeSources(config, cwd), maxContext > 200_000)
+        const config = await loadClaudeConfig(roots)
+        return (_model: string | null, _cwd: string | null, _maxContext: number, s: SessionState) => windowOf(config, s)?.window ?? null
       })(),
       recentHours: 8 * 24
     })
@@ -521,7 +624,7 @@ export function toResources(raw: any): ResourcesView | null {
     agents: { cpu: n(r.agentProcesses?.cpu), memory: agentsMem },
     other: { memory: Math.max(0, total - orcaMem - agentsMem) },
     total,
-    workspaces: (Array.isArray(r.worktrees) ? r.worktrees : []).map((w: any) => ({
+    workspaces: (Array.isArray(r.worktrees) ? r.worktrees : []).filter(Boolean).map((w: any) => ({
       name: typeof w.worktreeName === 'string' && w.worktreeName ? w.worktreeName : String(w.repoName ?? strings[lang].untitled),
       agent: null,
       cpu: n(w.cpu),
@@ -568,6 +671,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('lang.set', (input) => {
     const next = asLang(input)
     // During a demo the language comes from demo.set only, so a reloading panel cannot change it.
+    if (next) userLang = next
     if (!next || next === lang || demo) return
     lang = next
     resourcesCache = null
@@ -575,8 +679,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
   windowLog = (message) => orca.log(message)
   orca.panels.handle('window.set', async (input) => {
-    const result = await setWindow(input)
-    if (result.ok) void tick(orca)
+    const result = saving.then(() => setWindow(input))
+    saving = result
+    // Answer once the new choice is in the numbers the panel asks for next.
+    if ((await result).ok) await tick(orca)
     return result
   })
   orca.panels.handle('demo.set', (input) => {
@@ -586,7 +692,10 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (pick) lang = pick
     demoTab = view === 'resources' ? 'resources' : 'session'
     demo = input === true || pick !== null
-    if (!demo) lastSignature = ''
+    if (!demo) {
+      lastSignature = ''
+      lang = userLang
+    }
     const now = Date.now()
     const snap = demo ? demoSnap(now) : snapshot
     orca.panels.post('stats.changed', snap)

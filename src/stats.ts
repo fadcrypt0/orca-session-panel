@@ -4,7 +4,7 @@ import type { AgentKind, ChatView, PlanTask, WindowChoiceView } from './protocol
 import { allocateLimits, limitWindows, type History, type LimitKind, type Reading } from './limits'
 import { callCommand, commandMix, scriptMix, type Mix } from './commands'
 import { codePlanArgs, textPlan } from './plan'
-import { claudeCompactAt } from './claude-window'
+import { claudeCompactAt, modelVersion } from './claude-window'
 import { codexCompactAt } from './codex-window'
 export { limitWindows, limitView, type LimitKind, type Reading } from './limits'
 
@@ -18,6 +18,8 @@ type ClaudeMsg = {
   input: number
   cacheRead: number
   cacheWrite: number
+  /** The part of cacheWrite kept for an hour: it costs more. */
+  cacheHour: number
   output: number
 }
 
@@ -39,6 +41,8 @@ export type SessionState = {
   /** For a subagent file: the main session id. */
   parentId: string | null
   cwd: string | null
+  /** The folder the chat started in: project settings live there, `cwd` moves with every `cd`. */
+  root: string | null
   model: string | null
   firstAt: number | null
   lastAt: number | null
@@ -47,6 +51,7 @@ export type SessionState = {
   context: number | null
   contextAt: number
   contextWindow: number | null
+  /** The biggest context on the current model. */
   maxContext: number
   tokens: { input: number; cacheRead: number; cacheWrite: number; output: number }
   /** Request timestamp -> token weight (by model price). */
@@ -75,6 +80,8 @@ export type SessionState = {
   planAt: number
   planSource: 'tool' | 'text' | null
   currentTask: string | null
+  /** When /autocompact last changed the window inside this chat. */
+  windowSetAt: number
 }
 
 export function newSession(agent: AgentKind, sessionId: string, project: string, parentId: string | null = null): SessionState {
@@ -84,6 +91,7 @@ export function newSession(agent: AgentKind, sessionId: string, project: string,
     project,
     parentId,
     cwd: null,
+    root: null,
     model: null,
     firstAt: null,
     lastAt: null,
@@ -112,7 +120,8 @@ export function newSession(agent: AgentKind, sessionId: string, project: string,
     plan: null,
     planAt: 0,
     planSource: null,
-    currentTask: null
+    currentTask: null,
+    windowSetAt: 0
   }
 }
 
@@ -124,11 +133,16 @@ const addTo = (m: Map<number, number>, t: number, w: number): void => {
   m.set(t, (m.get(t) ?? 0) + w)
 }
 
-function claudeMultiplier(model: string | null): number {
+/** Dollars per million input tokens and the share of it a cache read costs, from Anthropic's price
+ * list. A version newer than the list counts as the newest one known. `prompt`: the request's input. */
+function claudePrice(model: string | null, prompt: number): { input: number; read: number } {
   const m = (model ?? '').toLowerCase()
-  if (m.includes('haiku')) return 1
-  if (m.includes('sonnet')) return 3
-  return 5
+  const v = modelVersion(m)
+  const from = (version: number): boolean => v !== null && v >= version
+  if (m.includes('haiku')) return { input: !from(5.5) ? 1 : prompt > 100_000 ? 0.5 : 0.1, read: 0.1 }
+  if (m.includes('sonnet')) return { input: from(5) ? 2 : 3, read: from(5.5) ? 0.05 : 0.1 }
+  if (m.includes('fable') || m.includes('mythos')) return { input: from(5.2) ? 8 : 10, read: from(5.1) ? 0.025 : 0.1 }
+  return { input: from(5.5) ? 4 : v !== null && v < 4.5 ? 15 : 5, read: from(5.5) ? 0.05 : 0.1 }
 }
 
 function touch(s: SessionState, t: number): void {
@@ -141,10 +155,9 @@ function promptText(content: unknown): string | null {
   if (typeof content === 'string') return content
   if (Array.isArray(content)) {
     if (content.some((b) => b && typeof b === 'object' && (b as { type?: string }).type === 'tool_result')) return null
-    const text = content.find((b) => b && typeof b === 'object' && (b as { type?: string }).type === 'text') as
-      | { text?: string }
-      | undefined
-    return typeof text?.text === 'string' ? text.text : null
+    const texts = content.flatMap((b) => (b?.type === 'text' && typeof b.text === 'string' ? [b.text as string] : []))
+    // Claude Code can put its own <system-reminder> block before the person's text.
+    return texts.find((x) => x.trim() && !x.trimStart().startsWith('<')) ?? texts[0] ?? null
   }
   return null
 }
@@ -304,11 +317,22 @@ const parseTime = (v: unknown): number => (typeof v === 'string' ? Date.parse(v)
 export function addClaudeLine(s: SessionState, r: Record<string, any>): void {
   const t = parseTime(r.timestamp)
   if (!Number.isFinite(t)) return
-  if (typeof r.cwd === 'string') s.cwd = r.cwd
+  if (typeof r.cwd === 'string') {
+    s.cwd = r.cwd
+    s.root ??= r.cwd
+  }
   if (r.type === 'system' && r.subtype === 'compact_boundary' && !s.parentId) {
     s.chars = emptyChars()
+    // The exact size comes with the next reply. Until then: the system part plus what was kept.
+    const kept = num(r.compactMetadata?.postTokens)
+    if (kept > 0 && s.context !== null) {
+      s.context = Math.min(s.context, (s.baseline ?? 0) + kept)
+      s.contextAt = Math.max(s.contextAt, t)
+    }
     return
   }
+  if (r.type === 'system' && r.subtype === 'local_command' && typeof r.content === 'string' &&
+      /^<local-command-stdout>Auto-compact window .* set to /.test(r.content)) s.windowSetAt = t
   if (!s.parentId && !r.isSidechain) {
     if (r.type === 'user' || r.type === 'assistant') countClaude(s, r)
     if (r.type === 'user' && Array.isArray(r.toolUseResult?.newTodos)) {
@@ -324,9 +348,10 @@ export function addClaudeLine(s: SessionState, r: Record<string, any>): void {
         !r.isSidechain && promptText(r.message?.content) !== null) endPlan(s, t)
     touch(s, t)
     s.lastInputAt = t
-    if (r.isMeta || r.isSidechain || s.parentId) return
+    // The summary after a compaction and the interruption mark are written by Claude Code.
+    if (r.isMeta || r.isSidechain || r.isCompactSummary || s.parentId) return
     const text = promptText(r.message?.content)
-    if (text !== null) {
+    if (text !== null && !text.startsWith('[Request interrupted')) {
       s.prompts += 1
       rememberPrompt(s, text)
     }
@@ -340,11 +365,15 @@ export function addClaudeLine(s: SessionState, r: Record<string, any>): void {
   // usage limit. It was never sent to the model: keep the last real context and request count.
   if (typeof m.model === 'string' && m.model.startsWith('<')) return
   touch(s, t)
-  if (typeof m.model === 'string') s.model = m.model
+  const model: string | null = typeof m.model === 'string' ? m.model : s.model
+  if (s.parentId || !r.isSidechain) {
+    if (s.model !== null && model !== s.model) s.maxContext = 0
+    s.model = model
+  }
   const id: string = typeof m.id === 'string' ? m.id : String(r.uuid ?? t)
   let msg = s.msgs.get(id)
   if (!msg) {
-    msg = { start: s.lastInputAt ?? t, first: t, last: t, input: 0, cacheRead: 0, cacheWrite: 0, output: 0 }
+    msg = { start: s.lastInputAt ?? t, first: t, last: t, input: 0, cacheRead: 0, cacheWrite: 0, cacheHour: 0, output: 0 }
     s.msgs.set(id, msg)
     s.requests += 1
   }
@@ -353,12 +382,14 @@ export function addClaudeLine(s: SessionState, r: Record<string, any>): void {
     input: Math.max(msg.input, num(u.input_tokens)),
     cacheRead: Math.max(msg.cacheRead, num(u.cache_read_input_tokens)),
     cacheWrite: Math.max(msg.cacheWrite, num(u.cache_creation_input_tokens)),
+    cacheHour: Math.max(msg.cacheHour, num(u.cache_creation?.ephemeral_1h_input_tokens)),
     output: Math.max(msg.output, num(u.output_tokens))
   }
   const d = {
     input: next.input - msg.input,
     cacheRead: next.cacheRead - msg.cacheRead,
     cacheWrite: next.cacheWrite - msg.cacheWrite,
+    cacheHour: next.cacheHour - msg.cacheHour,
     output: next.output - msg.output
   }
   Object.assign(msg, next)
@@ -366,7 +397,9 @@ export function addClaudeLine(s: SessionState, r: Record<string, any>): void {
   s.tokens.cacheRead += d.cacheRead
   s.tokens.cacheWrite += d.cacheWrite
   s.tokens.output += d.output
-  const w = claudeMultiplier(s.model) * (d.input + 1.25 * d.cacheWrite + 0.1 * d.cacheRead + 5 * d.output)
+  // A cache write costs 1.25 of the input price for five minutes and 2 for an hour.
+  const price = claudePrice(model, next.input + next.cacheRead + next.cacheWrite)
+  const w = price.input * (d.input + 1.25 * d.cacheWrite + 0.75 * d.cacheHour + price.read * d.cacheRead + 5 * d.output)
   addTo(s.buckets, msg.first, w)
   if (!s.parentId && !r.isSidechain && msg.first >= s.contextAt) {
     s.contextAt = msg.first
@@ -545,7 +578,7 @@ export function contextWindowFor(s: SessionState, override: number, fromClaude: 
   // Codex reports the usable window itself (95% of the model's, or of model_context_window).
   if (s.contextWindow) return s.contextWindow
   // A bigger context than the window means it was changed during the chat: show the full model size.
-  if (fromClaude) return s.maxContext > fromClaude ? Math.max(1_000_000, fromClaude) : fromClaude
+  if (fromClaude) return (s.context ?? 0) > fromClaude ? Math.max(1_000_000, fromClaude) : fromClaude
   let window = model.includes('opus') || model.includes('[1m]') ? 1_000_000 : 200_000
   if (s.maxContext > window) window = 1_000_000
   return window
@@ -589,7 +622,7 @@ export type BuildInput = {
   now: number
   claudeWindow: number
   /** Claude Code's own window for a model in a chat folder, when it can be read. */
-  claudeWindowFor?: (model: string | null, cwd: string | null, maxContext?: number) => number | null
+  claudeWindowFor?: (model: string | null, cwd: string | null, maxContext: number, s: SessionState) => number | null
   /** "Autocompact at" for a chat, when the model's limit is known. */
   windowChoiceFor?: (s: SessionState) => WindowChoiceView | null
   /** Tokens at which the agent compacts this chat, given its window (default: each agent's rule). */
@@ -648,7 +681,7 @@ export function buildChats(input: BuildInput): ChatView[] {
         tokens.output += c.tokens.output
       }
       const window = s.agent === 'claude'
-        ? contextWindowFor(s, input.claudeWindow, input.claudeWindowFor?.(s.model, s.cwd, s.maxContext) ?? null)
+        ? contextWindowFor(s, input.claudeWindow, input.claudeWindowFor?.(s.model, s.root ?? s.cwd, s.maxContext, s) ?? null)
         : contextWindowFor(s, 0)
       const reportedDone = (input.doneAt?.get(s.sessionId) ?? 0) >= (s.lastAt ?? Infinity)
       const inactive = s.lastAt !== null && now - s.lastAt >= INACTIVE_PLAN_MS && !input.runningIds?.has(s.sessionId)

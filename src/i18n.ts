@@ -25,7 +25,9 @@ const ru = {
   autoWindow: 'Автоматически',
   compactsNow: 'сжатие начнётся сразу',
   setByProject: 'Размер задан в настройках проекта, этот выбор не действует.',
+  setByEnv: 'Размер задан переменной CLAUDE_CODE_AUTO_COMPACT_WINDOW, этот выбор не действует.',
   newChatsOnly: 'Для новых чатов GPT.',
+  openChatCommand: 'Этот чат открыт раньше, выбранный размер в нём не действует. Чтобы сменить и в нём, отправьте в него (сработает, когда агент закончит ответ):',
   saveFailed: 'Не удалось сохранить настройку.',
   system: 'Системное',
   yourMessages: 'Ваши сообщения',
@@ -93,7 +95,9 @@ const en: typeof ru = {
   autoWindow: 'Automatic',
   compactsNow: 'compacts right away',
   setByProject: 'Project settings set the size; this choice has no effect.',
+  setByEnv: 'CLAUDE_CODE_AUTO_COMPACT_WINDOW sets the size; this choice has no effect.',
   newChatsOnly: 'For new GPT chats.',
+  openChatCommand: 'This chat was opened earlier and does not use the chosen size. To change it too, send it this (it works once the agent finishes its reply):',
   saveFailed: 'Could not save the setting.',
   system: 'System',
   yourMessages: 'Your messages',
@@ -152,6 +156,8 @@ export const strings: Record<Lang, Strings> = { ru, en }
 export const dec = (lang: Lang, s: string): string => (lang === 'ru' ? s.replace('.', ',') : s)
 
 export function fmtTokensIn(lang: Lang, n: number, digits1 = true): string {
+  // What would round to "1000K" is a million.
+  if (n < 1_000_000 && n >= (digits1 ? 999_950 : 999_500)) n = 1_000_000
   if (n >= 1_000_000) {
     const v = (n / 1_000_000).toFixed(digits1 ? (n % 1_000_000 === 0 ? 0 : 2) : 1)
     return lang === 'ru' ? `${dec(lang, v)} млн` : `${v}M`
@@ -166,7 +172,7 @@ export function fmtTokensIn(lang: Lang, n: number, digits1 = true): string {
 /** Reset countdown, e.g. "in 3 h 12 min". */
 export function fmtInLang(lang: Lang, ms: number): string {
   if (ms <= 0) return strings[lang].now
-  const min = Math.round(ms / 60_000)
+  const min = Math.max(1, Math.round(ms / 60_000))
   const d = Math.floor(min / 1440)
   const h = Math.floor((min % 1440) / 60)
   const m = min % 60
@@ -189,6 +195,6 @@ export function fmtAgoLang(lang: Lang, ms: number): string {
 }
 
 export function fmtBytesLang(lang: Lang, b: number): string {
-  if (b >= 1024 ** 3) return `${dec(lang, (b / 1024 ** 3).toFixed(1))} ${lang === 'ru' ? 'ГБ' : 'GB'}`
+  if (b >= 1023.5 * 1024 ** 2) return `${dec(lang, (b / 1024 ** 3).toFixed(1))} ${lang === 'ru' ? 'ГБ' : 'GB'}`
   return `${Math.round(b / 1024 ** 2)} ${lang === 'ru' ? 'МБ' : 'MB'}`
 }

@@ -62,7 +62,7 @@ export function limitWindows(readings: Reading[], agent: AgentKind, kind: LimitK
 
 type Usage = { sessionId: string; owner: string; weights: Map<number, number> }
 type Spend = { at: number; owner: string; weight: number }
-type Share = { percent: number; covered: number }
+type Share = { percent: number }
 type Split = { shares: Map<string, Share>; local: number; last: Point }
 
 /** Consume each request exactly once, including requests stamped at the same time as
@@ -75,9 +75,7 @@ function splitWindow(win: LimitWindow, events: Spend[]): Split {
   for (const point of win.points) {
     while (index < events.length && events[index].at <= point.at) {
       const e = events[index++]
-      let share = shares.get(e.owner)
-      if (!share) shares.set(e.owner, (share = { percent: 0, covered: 0 }))
-      share.covered += e.weight
+      if (!shares.has(e.owner)) shares.set(e.owner, { percent: 0 })
       pending.set(e.owner, (pending.get(e.owner) ?? 0) + e.weight)
       weight += e.weight
     }
@@ -123,7 +121,8 @@ function continueWindow(win: LimitWindow, events: Spend[], owner: string, saved:
 export function allocateLimits(windows: LimitWindow[], usage: Usage[], now: number) {
   const hints = new Map<string, { at: number; win: LimitWindow }[]>()
   const spends = new Map<LimitWindow, Spend[]>()
-  const totals = new Map<string, number>()
+  /** Every request of a chat, and whether a reading was taken after it in its window. */
+  const requests = new Map<string, { at: number; weight: number; read: boolean }[]>()
   for (const win of windows) {
     spends.set(win, [])
     for (const p of win.points) {
@@ -137,23 +136,23 @@ export function allocateLimits(windows: LimitWindow[], usage: Usage[], now: numb
   for (const { sessionId, owner, weights } of usage) {
     const list = hints.get(sessionId) ?? []
     let index = 0
+    const mine = requests.get(owner) ?? []
+    requests.set(owner, mine)
     for (const [at, weight] of [...weights].sort(([a], [b]) => a - b)) {
-      totals.set(owner, (totals.get(owner) ?? 0) + weight)
       while (index < list.length && list[index].at < at) index++
       const valid = (w: LimitWindow) => at >= w.start && at < w.end
       const match = [list[index]?.win, list[index - 1]?.win].find((w) => w && valid(w))
         ?? windows.find(valid)
       if (match) spends.get(match)!.push({ at, owner, weight })
+      mine.push({ at, weight, read: !!match && at <= match.points[match.points.length - 1].at })
     }
   }
   const splits = windows.map((win) => ({ win, ...splitWindow(win, spends.get(win)!) }))
   return (owner: string, history: Saved[] = []): LimitView => {
-    let covered = 0
     const live: Current[] = []
     const preferred = hints.get(owner)?.at(-1)?.win
     for (const { win, shares, local, last } of splits) {
       const mine = shares.get(owner)
-      covered += mine?.covered ?? 0
       const previous = history.findIndex((x) => Math.abs(x.resetsAt - win.end) <= RESET_DRIFT)
       let current: Current = {
         at: last.at, resetsAt: win.end, percent: last.percent,
@@ -177,7 +176,13 @@ export function allocateLimits(windows: LimitWindow[], usage: Usage[], now: numb
       if (saved.resetsAt > now && !live.some((x) => x.resetsAt === saved.resetsAt)) live.push(saved)
     }
     const current = live.find((x) => x.resetsAt === preferred?.end) ?? live.sort((a, b) => b.at - a.at)[0] ?? null
-    const total = totals.get(owner) ?? 0
+    // Readings Orca has dropped since still count: their result is in the saved history.
+    const length = windows.length ? windows[0].end - windows[0].start : 0
+    let total = 0, covered = 0
+    for (const { at, weight, read } of requests.get(owner) ?? []) {
+      total += weight
+      if (read || history.some((x) => at <= x.at && at >= x.resetsAt - length)) covered += weight
+    }
     return {
       current,
       chatPercent: history.length ? r2(history.reduce((sum, x) => sum + x.chatPercent, 0)) : null,

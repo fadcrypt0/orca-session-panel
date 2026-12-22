@@ -25,8 +25,9 @@ export type ClaudeWindowSources = {
 }
 
 /** "400k", "1M", 400000 -> tokens; "auto" or anything else -> null. Like Claude Code, a bare 100 to
- * 1000 means thousands and anything smaller than 100K counts as 100K. */
-function parseWindow(v: unknown): number | null {
+ * 1000 means thousands (`exact`: tokens, as in the environment variable) and anything smaller than
+ * 100K counts as 100K. */
+function parseWindow(v: unknown, exact = false): number | null {
   let n: number
   if (typeof v === 'number') n = v
   else if (typeof v === 'string') {
@@ -35,7 +36,7 @@ function parseWindow(v: unknown): number | null {
     n = Number(m[1]) * (m[2].toLowerCase() === 'k' ? 1_000 : m[2].toLowerCase() === 'm' ? 1_000_000 : 1)
   } else return null
   if (!Number.isFinite(n) || n <= 0) return null
-  if (n >= 100 && n <= 1000) n *= 1_000
+  if (!exact && n >= 100 && n <= 1000) n *= 1_000
   return Math.max(MIN_WINDOW, Math.round(n))
 }
 
@@ -43,7 +44,7 @@ const MIN_WINDOW = 100_000
 const LEGACY_WINDOW = 200_000
 
 /** "claude-opus-4-6" -> 4.6, "claude-sonnet-5" -> 5, unknown -> null. */
-function modelVersion(model: string): number | null {
+export function modelVersion(model: string): number | null {
   const m = baseModel(model).match(/^claude-[a-z]+-(\d+)(?:-(\d))?(?:-|$)/)
   return m ? Number(m[1]) + (m[2] ? Number(m[2]) / 10 : 0) : null
 }
@@ -59,6 +60,13 @@ function isNative1M(model: string, catalogLimit: number): boolean {
 const baseModel = (model: string) => model.toLowerCase().replace(/\[1m\]$/, '').replace(/-\d{8}$/, '')
 const matches = (key: string, model: string) => baseModel(key) === baseModel(model)
 
+/** CLAUDE_CODE_AUTO_COMPACT_WINDOW from the settings files; Claude Code ignores an unusable value. */
+function envWindow(files: unknown[]): number | null {
+  let v: unknown
+  for (const file of files) v = (file as Settings | null)?.env?.CLAUDE_CODE_AUTO_COMPACT_WINDOW ?? v
+  return parseWindow(v, true)
+}
+
 /** The window the person chose: per model beats the file's general value, later files beat earlier. */
 function chosenWindow(model: string, files: unknown[]): number | 'auto' | null {
   let chosen: number | 'auto' | null = null
@@ -66,7 +74,7 @@ function chosenWindow(model: string, files: unknown[]): number | 'auto' | null {
     const s = file as Settings | null
     if (!s || typeof s !== 'object') continue
     const perModel = Object.entries(s.modelSettings ?? {}).find(([k]) => matches(k, model))?.[1]?.autoCompactWindow
-    const value = perModel ?? s.autoCompactWindow ?? s.env?.CLAUDE_CODE_AUTO_COMPACT_WINDOW
+    const value = perModel ?? s.autoCompactWindow
     if (value === undefined) continue
     chosen = value === 'auto' ? 'auto' : parseWindow(value) ?? chosen
   }
@@ -83,7 +91,7 @@ export type ClaudeWindowInfo = { window: number; compactAt: number }
 export function claudeWindowInfo(model: string | null, src: ClaudeWindowSources, wide = false): ClaudeWindowInfo | null {
   if (!model || model.startsWith('<')) return null
   const catalog = [...src.limits].find(([id]) => matches(id, model))?.[1] ?? null
-  const chosen = chosenWindow(model, src.settings)
+  const chosen = envWindow(src.settings) ?? chosenWindow(model, src.settings)
   const native = catalog !== null && isNative1M(model, catalog)
   const limit = catalog === null ? null : catalog >= ONE_MILLION && !native && !wide && !model.endsWith('[1m]') ? LEGACY_WINDOW : catalog
   if (typeof chosen === 'number') {
@@ -93,6 +101,18 @@ export function claudeWindowInfo(model: string | null, src: ClaudeWindowSources,
   if (limit === null || catalog === null) return null
   const window = native ? AUTO_ON_1M : limit
   return { window, compactAt: window < catalog ? claudeCompactAt(window) : window }
+}
+
+/** The same for a chat that is open now. `then`: the settings it started with, `now`: the current ones.
+ * Checked with /context while the file changes: a size set at start stays; a chat started on auto
+ * leaves the tuned window for the model's full one as soon as any size is set. */
+export function openChatWindowInfo(model: string | null, then: ClaudeWindowSources, now: ClaudeWindowSources, wide = false): ClaudeWindowInfo | null {
+  const info = claudeWindowInfo(model, then, wide)
+  if (!model || !info) return info
+  const size = (src: ClaudeWindowSources) => envWindow(src.settings) ?? chosenWindow(model, src.settings)
+  const limit = now.limits.get(canonicalModel(model, now.limits))
+  if (typeof size(then) === 'number' || typeof size(now) !== 'number' || !limit || !isNative1M(model, limit)) return info
+  return { window: limit, compactAt: claudeCompactAt(limit) }
 }
 
 export function claudeWindow(model: string | null, src: ClaudeWindowSources, wide = false): number | null {
@@ -127,7 +147,7 @@ export type WindowChoice = {
   auto: number
   limit: number
   /** A project setting or CLAUDE_CODE_AUTO_COMPACT_WINDOW decides instead of the user's choice. */
-  lockedBy?: 'project'
+  lockedBy?: 'project' | 'env'
 }
 
 /** The catalog's id for a transcript model name ("claude-opus-5-5-20261101" -> "claude-opus-5-5"). */
@@ -135,39 +155,45 @@ export function canonicalModel(model: string, limits: Map<string, number>): stri
   return [...limits.keys()].find((id) => matches(id, model)) ?? baseModel(model)
 }
 
-/** The choice to show for this chat: from the user's settings file, which is where it is saved. */
-export function claudeWindowChoice(model: string | null, user: unknown, project: unknown[], limits: Map<string, number>): WindowChoice | null {
+/** The choice to show for this chat: from the user's settings file, which is where it is saved.
+ * `wide`: as in claudeWindowInfo. */
+export function claudeWindowChoice(model: string | null, user: unknown, project: unknown[], limits: Map<string, number>, wide = false): WindowChoice | null {
   if (!model || model.startsWith('<')) return null
   const id = canonicalModel(model, limits)
   const catalog = limits.get(id)
   if (!catalog) return null
   const native = isNative1M(id, catalog)
-  const limit = catalog >= ONE_MILLION && !native && !model.endsWith('[1m]') ? LEGACY_WINDOW : catalog
+  const limit = catalog >= ONE_MILLION && !native && !wide && !model.endsWith('[1m]') ? LEGACY_WINDOW : catalog
   const auto = native ? AUTO_ON_1M : limit
-  const mine = chosenWindow(model, [user])
+  const env = envWindow([user, ...project])
+  const mine = env ?? chosenWindow(model, [user])
   const theirs = chosenWindow(model, project)
   return {
     model: id,
     chosen: typeof mine === 'number' ? Math.min(mine, limit) : 'auto',
     auto,
     limit,
-    ...(theirs !== null ? { lockedBy: 'project' as const } : {})
+    ...(env !== null ? { lockedBy: 'env' as const } : theirs !== null ? { lockedBy: 'project' as const } : {})
   }
 }
 
-/** The settings file text with this model's autoCompactWindow set ("auto" removes it). Everything
- * else stays as it was. Throws on a file that isn't a JSON object, so a broken file is never replaced. */
+/** The settings file text with this model's autoCompactWindow set ("auto" removes it, or is written
+ * out when a general autoCompactWindow would decide instead). Everything else stays as it was. Throws on a file that isn't a JSON object, so a broken file is never replaced. */
 export function withWindow(text: string | null, model: string, value: number | 'auto'): string {
-  const data: Record<string, any> = text && text.trim() ? JSON.parse(text) : {}
+  // Windows editors can start the file with a byte order mark, which JSON.parse refuses.
+  const mark = text?.startsWith('\uFEFF') ? '\uFEFF' : ''
+  const body = text?.slice(mark.length)
+  const data: Record<string, any> = body?.trim() ? JSON.parse(body) : {}
   if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('settings.json is not an object')
   const all: Record<string, any> = data.modelSettings && typeof data.modelSettings === 'object' ? data.modelSettings : {}
   const entry: Record<string, unknown> = all[model] && typeof all[model] === 'object' ? all[model] : {}
-  if (value === 'auto') delete entry.autoCompactWindow
+  if (value === 'auto' && (data.autoCompactWindow ?? 'auto') === 'auto') delete entry.autoCompactWindow
   else entry.autoCompactWindow = value
   if (Object.keys(entry).length) all[model] = entry
   else delete all[model]
   if (Object.keys(all).length) data.modelSettings = all
   else delete data.modelSettings
   const indent = text?.match(/\n([ \t]+)"/)?.[1] ?? '  '
-  return JSON.stringify(data, null, indent) + (text === null || text.endsWith('\n') ? '\n' : '')
+  const out = JSON.stringify(data, null, indent) + (text === null || text.endsWith('\n') ? '\n' : '')
+  return mark + (text?.includes('\r\n') ? out.replace(/\n/g, '\r\n') : out)
 }
